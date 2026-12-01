@@ -1,90 +1,141 @@
 package aim
 
-import android.content.Context
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.view.MotionEvent
-import android.view.View
-import kotlin.math.hypot
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.IBinder
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.Toast
 
-class AimOverlayView(context: Context) : View(context) {
-    var editMode = false
-        set(v) { field = v; invalidate() }
-    var scene: Scene? = null
-        set(v) { field = v; invalidate() }
-    var onBoundsChanged: ((TableBounds) -> Unit)? = null
+class OverlayService : Service() {
+    private lateinit var wm: WindowManager
+    private var overlay: AimOverlayView? = null
+    private var panel: LinearLayout? = null
+    private var grabber: ScreenGrabber? = null
+    private var auto: AutoAim? = null
+    private var power = 0.5f
 
-    private class Handle(val label: String, var fx: Float, var fy: Float)
+    override fun onBind(intent: Intent?): IBinder? = null
 
-    // Ekranın oranı olarak, 172760.jpg'den gözle ölçüldü. EDIT modunda kontrol et.
-    private val tl = Handle("TL", 0.194f, 0.255f)
-    private val br = Handle("BR", 0.806f, 0.896f)
-    private var dragged: Handle? = null
+    override fun onCreate() {
+        super.onCreate()
+        startAsForeground()
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val view = AimOverlayView(this)
+        overlay = view
+        wm.addView(view, overlayParams(touchable = false))
 
-    private fun stroke(argb: Long, w: Float) = Paint().apply {
-        color = argb.toInt(); strokeWidth = w; style = Paint.Style.STROKE; isAntiAlias = true
-    }
-    private val cyan = stroke(0xFF00E5FF, 4f)
-    private val cyanThin = stroke(0xFF00E5FF, 2.5f)
-    private val pink = stroke(0xFFFF40FF, 4f)
-    private val ring = stroke(0xFF00FF66, 2f)
-    private val box = stroke(0xFF00FF00, 3f)
-    private val dot = Paint().apply { color = Color.YELLOW; isAntiAlias = true }
-    private val txt = Paint().apply { color = Color.BLACK; textSize = 28f; textAlign = Paint.Align.CENTER }
-    private val info = Paint().apply { color = Color.YELLOW; textSize = 30f; isAntiAlias = true }
-
-    fun boundsFrac() = TableBounds(
-        minOf(tl.fx, br.fx), minOf(tl.fy, br.fy), maxOf(tl.fx, br.fx), maxOf(tl.fy, br.fy))
-
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (!editMode) return false
-        val w = width.toFloat()
-        val h = height.toFloat()
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> dragged = listOf(tl, br)
-                .minByOrNull { hypot(it.fx * w - e.x, it.fy * h - e.y) }
-                ?.takeIf { hypot(it.fx * w - e.x, it.fy * h - e.y) < 90f }
-            MotionEvent.ACTION_MOVE -> dragged?.let {
-                it.fx = (e.x / w).coerceIn(0f, 1f)
-                it.fy = (e.y / h).coerceIn(0f, 1f)
-                onBoundsChanged?.invoke(boundsFrac())
-                invalidate()
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> dragged = null
+        val edit = Button(this).apply { text = "EDIT"; textSize = 11f; minWidth = 0 }
+        edit.setOnClickListener {
+            val editing = !view.editMode
+            view.editMode = editing
+            edit.text = if (editing) "PLAY" else "EDIT"
+            wm.updateViewLayout(view, overlayParams(touchable = editing))
         }
-        return true
+        val seek = SeekBar(this).apply {
+            max = 100; progress = 50
+            layoutParams = LinearLayout.LayoutParams(150, LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { power = p / 100f }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        val shoot = Button(this).apply { text = "SHOOT"; textSize = 11f; minWidth = 0 }
+        shoot.setOnClickListener {
+            if (view.editMode) { toast("Önce PLAY moduna geç"); return@setOnClickListener }
+            val svc = ShotAccessibilityService.instance
+            if (svc == null) { toast("Erişilebilirlik servisi kapalı"); return@setOnClickListener }
+            svc.shoot(ShotConfig.bar, power, view.width, view.height)?.let { toast(it) }
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(edit); addView(seek); addView(shoot)
+        }
+        panel = row
+        wm.addView(row, WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.BOTTOM or Gravity.START })
     }
 
-    private fun poly(c: Canvas, pts: List<Vec2>, sx: Float, sy: Float, p: Paint) {
-        for (i in 0 until pts.size - 1)
-            c.drawLine(pts[i].x * sx, pts[i].y * sy, pts[i + 1].x * sx, pts[i + 1].y * sy, p)
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        @Suppress("DEPRECATION")
+        val data = intent?.getParcelableExtra<Intent>("data")
+        val code = intent?.getIntExtra("code", 0) ?: 0
+        if (data != null && auto == null) startCapture(code, data)
+        return START_NOT_STICKY
     }
 
-    override fun onDraw(c: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        if (editMode) {
-            val b = boundsFrac()
-            c.drawRect(b.minX * w, b.minY * h, b.maxX * w, b.maxY * h, box)
-            for (hd in listOf(tl, br)) {
-                c.drawCircle(hd.fx * w, hd.fy * h, 34f, dot)
-                c.drawText(hd.label, hd.fx * w, hd.fy * h + 10f, txt)
-            }
-            return
+    private fun startCapture(code: Int, data: Intent) {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val proj = mpm.getMediaProjection(code, data)
+        val size = realSize()
+        // Oyun yatay: her zaman uzun kenar genişlik.
+        val g = ScreenGrabber(proj, maxOf(size.first, size.second), minOf(size.first, size.second),
+            resources.displayMetrics.densityDpi)
+        grabber = g
+        val ai = AutoAim(g) { scene -> overlay?.post { overlay?.scene = scene } }
+        auto = ai
+        overlay?.onBoundsChanged = { ai.boundsFrac = it }
+        ai.boundsFrac = overlay?.boundsFrac()
+        ai.start()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun realSize(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            return Pair(b.width(), b.height())
         }
-        val s = scene ?: return
-        val sx = w / s.fw
-        val sy = h / s.fh
-        c.drawText(s.info, 40f, 50f, info)
-        for (p in s.balls) c.drawCircle(p.x * sx, p.y * sy, s.r * sx, ring)
-        s.cue?.let { c.drawCircle(it.x * sx, it.y * sy, s.r * sx, cyanThin) }
-        s.pred?.let { p ->
-            poly(c, p.cuePath, sx, sy, cyan)
-            p.ghost?.let { c.drawCircle(it.x * sx, it.y * sy, s.r * sx, cyanThin) }
-            poly(c, p.objectPath, sx, sy, pink)
-            poly(c, p.cueAfter, sx, sy, cyanThin)
-        }
+        val dm = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    private fun overlayParams(touchable: Boolean): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, flags, PixelFormat.TRANSLUCENT
+        )
+    }
+
+    private fun startAsForeground() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("aim", "AimLine", NotificationManager.IMPORTANCE_LOW))
+        val n = Notification.Builder(this, "aim")
+            .setContentTitle("AimLine running")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        else startForeground(1, n)
+    }
+
+    override fun onDestroy() {
+        auto?.stop()
+        grabber?.close()
+        overlay?.let { wm.removeView(it) }
+        panel?.let { wm.removeView(it) }
+        super.onDestroy()
     }
 }
