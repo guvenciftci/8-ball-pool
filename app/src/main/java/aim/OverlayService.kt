@@ -7,8 +7,10 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Button
@@ -20,6 +22,8 @@ class OverlayService : Service() {
     private lateinit var wm: WindowManager
     private var overlay: AimOverlayView? = null
     private var panel: LinearLayout? = null
+    private var grabber: ScreenGrabber? = null
+    private var auto: AutoAim? = null
     private var power = 0.5f
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -53,8 +57,7 @@ class OverlayService : Service() {
             if (view.editMode) { toast("Önce PLAY moduna geç"); return@setOnClickListener }
             val svc = ShotAccessibilityService.instance
             if (svc == null) { toast("Erişilebilirlik servisi kapalı"); return@setOnClickListener }
-            val dm = resources.displayMetrics
-            svc.shoot(ShotConfig.bar, power, dm.widthPixels, dm.heightPixels)?.let { toast(it) }
+            svc.shoot(ShotConfig.bar, power, view.width, view.height)?.let { toast(it) }
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -66,6 +69,38 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.BOTTOM or Gravity.START })
+    }    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        @Suppress("DEPRECATION")
+        val data = intent?.getParcelableExtra<Intent>("data")
+        val code = intent?.getIntExtra("code", 0) ?: 0
+        if (data != null && auto == null) startCapture(code, data)
+        return START_NOT_STICKY
+    }
+
+    private fun startCapture(code: Int, data: Intent) {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        val proj = mpm.getMediaProjection(code, data)
+        val size = realSize()
+        // Oyun yatay: her zaman uzun kenar genişlik.
+        val g = ScreenGrabber(proj, maxOf(size.first, size.second), minOf(size.first, size.second),
+            resources.displayMetrics.densityDpi)
+        grabber = g
+        val ai = AutoAim(g) { scene -> overlay?.post { overlay?.scene = scene } }
+        auto = ai
+        overlay?.onBoundsChanged = { ai.boundsFrac = it }
+        ai.boundsFrac = overlay?.boundsFrac()
+        ai.start()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun realSize(): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            return Pair(b.width(), b.height())
+        }
+        val dm = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(dm)
+        return Pair(dm.widthPixels, dm.heightPixels)
     }    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
 
     private fun overlayParams(touchable: Boolean): WindowManager.LayoutParams {
@@ -87,12 +122,14 @@ class OverlayService : Service() {
             .setContentTitle("AimLine running")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
-        if (Build.VERSION.SDK_INT >= 34)
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, n)
     }
 
     override fun onDestroy() {
+        auto?.stop()
+        grabber?.close()
         overlay?.let { wm.removeView(it) }
         panel?.let { wm.removeView(it) }
         super.onDestroy()
